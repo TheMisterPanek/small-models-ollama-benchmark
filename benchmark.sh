@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # benchmark.sh — Ollama model benchmark for battery laptop (AMD Ryzen 5 6650U)
-# Usage: ./benchmark.sh [--models "m1 m2"] [--runs N] [--output DIR]
+# Usage: ./benchmark.sh [--models "m1 m2"] [--runs N] [--output DIR] [--check] [--help]
 
 set -euo pipefail
 
@@ -12,13 +12,38 @@ TIMESTAMP=$(date '+%Y%m%d_%H%M%S')
 DATA_CSV="${TMPDIR_BENCH}/data.csv"
 BATTERY_SYS="/sys/class/power_supply/BAT0"
 CUSTOM_MODELS=""
+CHECK_ONLY=0
+
+# ── Help ───────────────────────────────────────────────────────────────────
+show_help() {
+    cat <<'EOF'
+Usage: ./benchmark.sh [OPTIONS]
+
+Options:
+  --models "m1 m2"   Space-separated list of Ollama model names to benchmark
+                     (default: all models from 'ollama list')
+  --runs N           Number of runs per test (default: 3)
+  --output DIR       Directory for results and summary (default: script directory)
+  --check            Check environment readiness without running the benchmark
+  --help             Show this help message
+
+Examples:
+  ./benchmark.sh
+  ./benchmark.sh --models "llama3.2:3b gemma3:4b" --runs 5
+  ./benchmark.sh --output /tmp/results
+  ./benchmark.sh --check
+EOF
+}
 
 # ── Argument parsing ───────────────────────────────────────────────────────
+ORIGINAL_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --models) CUSTOM_MODELS="$2"; shift 2 ;;
         --runs)   RUNS_PER_TEST="$2"; shift 2 ;;
         --output) OUTPUT_DIR="$2"; shift 2 ;;
+        --check)  CHECK_ONLY=1; shift ;;
+        --help|-h) show_help; exit 0 ;;
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
 done
@@ -217,6 +242,98 @@ EOF
 # ── Helpers ────────────────────────────────────────────────────────────────
 SYSINFO_FILE=""  # set in setup()
 
+check_environment() {
+    local ok=1
+    _chk() {
+        local label="$1" status="$2" detail="${3:-}"
+        if [[ "$status" == "ok" ]]; then
+            printf '  [OK]   %s%s\n' "$label" "${detail:+  ($detail)}"
+        else
+            printf '  [FAIL] %s%s\n' "$label" "${detail:+  ($detail)}"
+            ok=0
+        fi
+    }
+
+    echo "=== Environment check ==="
+    echo ""
+    echo "Dependencies:"
+
+    [ "${BASH_VERSINFO[0]}" -ge 4 ] \
+        && _chk "bash 4+"        ok    "$(bash --version | head -1)" \
+        || _chk "bash 4+"        fail  "$(bash --version | head -1)"
+
+    command -v ollama  >/dev/null 2>&1 \
+        && _chk "ollama"         ok    "$(ollama --version 2>/dev/null | head -1)" \
+        || _chk "ollama"         fail  "not found — install from https://ollama.com"
+
+    command -v awk     >/dev/null 2>&1 \
+        && _chk "awk"            ok \
+        || _chk "awk"            fail  "install gawk"
+
+    command -v python3 >/dev/null 2>&1 \
+        && _chk "python3"        ok    "$(python3 --version 2>&1)" \
+        || _chk "python3"        fail  "install python3"
+
+    local grep_rc=0; grep -P '' /dev/null 2>/dev/null || grep_rc=$?
+    [[ "$grep_rc" -ne 2 ]] \
+        && _chk "GNU grep (-P)"  ok \
+        || _chk "GNU grep (-P)"  fail  "install grep from GNU coreutils"
+
+    command -v systemd-inhibit >/dev/null 2>&1 \
+        && _chk "systemd-inhibit" ok   "(screen-on during benchmark)" \
+        || _chk "systemd-inhibit" ok   "not found — screen may sleep during run (non-fatal)"
+
+    echo ""
+    echo "Ollama:"
+
+    if command -v ollama >/dev/null 2>&1; then
+        if ollama list >/dev/null 2>&1; then
+            _chk "ollama daemon" ok "running"
+            local models
+            mapfile -t models < <(get_models)
+            if [[ ${#models[@]} -eq 0 ]]; then
+                _chk "models available" fail "no models found — run 'ollama pull <model>'"
+            else
+                _chk "models available" ok "${#models[@]} model(s): ${models[*]}"
+            fi
+        else
+            _chk "ollama daemon" fail "not running — run 'ollama serve'"
+        fi
+    fi
+
+    echo ""
+    echo "Battery / power:"
+
+    if [[ -d "$BATTERY_SYS" ]]; then
+        local pct status
+        pct=$(cat "${BATTERY_SYS}/capacity" 2>/dev/null || echo "?")
+        status=$(cat "${BATTERY_SYS}/status" 2>/dev/null || echo "?")
+        _chk "battery detected" ok "${pct}% — ${status}"
+        [[ "$pct" != "?" && "$pct" -ge 20 ]] \
+            && _chk "battery >= 20%" ok "${pct}%" \
+            || _chk "battery >= 20%" fail "${pct}% — charge before a long run"
+    else
+        _chk "battery detected" ok "not found — energy tracking will be skipped (non-fatal)"
+    fi
+
+    echo ""
+    echo "Output directory:"
+
+    if mkdir -p "$OUTPUT_DIR" 2>/dev/null && [[ -w "$OUTPUT_DIR" ]]; then
+        _chk "output dir writable" ok "$OUTPUT_DIR"
+    else
+        _chk "output dir writable" fail "$OUTPUT_DIR"
+    fi
+
+    echo ""
+    if [[ "$ok" -eq 1 ]]; then
+        echo "Result: READY — all checks passed."
+    else
+        echo "Result: NOT READY — fix the FAIL items above before running."
+    fi
+    return $(( 1 - ok ))
+}
+
 setup() {
     mkdir -p "$TMPDIR_BENCH" "$RESULTS_DIR"
     trap 'rm -rf "$TMPDIR_BENCH"' EXIT
@@ -229,7 +346,8 @@ setup() {
     command -v ollama >/dev/null 2>&1 || { echo "ERROR: ollama not found"; exit 1; }
     command -v awk >/dev/null 2>&1 || { echo "ERROR: awk not found"; exit 1; }
     command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found"; exit 1; }
-    grep -P '' /dev/null 2>/dev/null || { echo "ERROR: GNU grep with -P required"; exit 1; }
+    local _grc=0; grep -P '' /dev/null 2>/dev/null || _grc=$?
+    [[ "$_grc" -ne 2 ]] || { echo "ERROR: GNU grep with -P required"; exit 1; }
 }
 
 get_models() {
@@ -721,6 +839,11 @@ generate_summary() {
 
 # ── Main ───────────────────────────────────────────────────────────────────
 main() {
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+        check_environment
+        exit $?
+    fi
+
     setup
 
     local models
@@ -751,5 +874,14 @@ main() {
     printf 'Summary: %s\n' "$SUMMARY_FILE"
     printf 'Per-model results: %s/results/\n' "$OUTPUT_DIR"
 }
+
+if [[ "$CHECK_ONLY" -eq 0 && -z "${_BENCH_INHIBITED:-}" ]] && command -v systemd-inhibit >/dev/null 2>&1; then
+    exec env _BENCH_INHIBITED=1 systemd-inhibit \
+        --what=idle:sleep:handle-lid-switch \
+        --who="benchmark.sh" \
+        --why="Running Ollama benchmark" \
+        --mode=block \
+        "$(readlink -f "$0")" "${ORIGINAL_ARGS[@]}"
+fi
 
 main "$@"
