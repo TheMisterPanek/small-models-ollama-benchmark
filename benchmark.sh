@@ -2,7 +2,10 @@
 # benchmark.sh — Ollama model benchmark for battery laptop (AMD Ryzen 5 6650U)
 # Usage: ./benchmark.sh [--models "m1 m2"] [--runs N] [--output DIR] [--check] [--help]
 
-set -euo pipefail
+set -uo pipefail
+set -E  # ERR trap inherited by functions
+trap '_rc=$?; printf "\n[ERR] %s line %s: %s (exit %s)\n" \
+    "${BASH_SOURCE[0]##*/}" "$LINENO" "$BASH_COMMAND" "$_rc" >&2' ERR
 
 # ── Defaults ───────────────────────────────────────────────────────────────
 RUNS_PER_TEST=3
@@ -13,6 +16,7 @@ DATA_CSV="${TMPDIR_BENCH}/data.csv"
 BATTERY_SYS="/sys/class/power_supply/BAT0"
 CUSTOM_MODELS=""
 CHECK_ONLY=0
+VERBOSE=0
 
 # ── Help ───────────────────────────────────────────────────────────────────
 show_help() {
@@ -24,6 +28,7 @@ Options:
                      (default: all models from 'ollama list')
   --runs N           Number of runs per test (default: 3)
   --output DIR       Directory for results and summary (default: script directory)
+  --verbose          Show prompt and streaming response during each run
   --check            Check environment readiness without running the benchmark
   --help             Show this help message
 
@@ -39,10 +44,11 @@ EOF
 ORIGINAL_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --models) CUSTOM_MODELS="$2"; shift 2 ;;
-        --runs)   RUNS_PER_TEST="$2"; shift 2 ;;
-        --output) OUTPUT_DIR="$2"; shift 2 ;;
-        --check)  CHECK_ONLY=1; shift ;;
+        --models)  CUSTOM_MODELS="$2"; shift 2 ;;
+        --runs)    RUNS_PER_TEST="$2"; shift 2 ;;
+        --output)  OUTPUT_DIR="$2"; shift 2 ;;
+        --verbose) VERBOSE=1; shift ;;
+        --check)   CHECK_ONLY=1; shift ;;
         --help|-h) show_help; exit 0 ;;
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
@@ -480,20 +486,40 @@ run_single_test() {
     energy_before=$(read_energy_uwh)
 
     local exit_code=0
-    echo "$prompt" | timeout 180 ollama run "$model" --keepalive 5m --verbose \
-        2>"$metrics_file" 1>"$response_file" || exit_code=$?
+    if [[ "$VERBOSE" -eq 1 ]]; then
+        printf '\n    Prompt: %s\n\n' "$prompt"
+        echo "$prompt" | timeout 180 ollama run "$model" --keepalive 5m --verbose \
+            2>"$metrics_file" | tee "$response_file" | strip_ansi || exit_code=$?
+        printf '\n'
+    else
+        printf '    run %s: running...' "$run_num"
+        echo "$prompt" | timeout 180 ollama run "$model" --keepalive 5m --verbose \
+            2>"$metrics_file" 1>"$response_file" || exit_code=$?
+    fi
 
     energy_after=$(read_energy_uwh)
 
     if [[ $exit_code -ne 0 ]]; then
-        echo "    [WARN] run failed (exit $exit_code), writing zeros"
+        if [[ "$VERBOSE" -eq 0 ]]; then printf '\r'; fi
+        printf '    [WARN] run %s failed (exit %s), writing zeros\n' "$run_num" "$exit_code"
         printf '%s,%s,%s,%s,0,0,0,0,0,%s,%s,0\n' \
             "$model" "$model_safe" "$test_id" "$run_num" \
             "$energy_before" "$energy_after" >> "$DATA_CSV"
         return
     fi
 
+    if [[ ! -s "$metrics_file" ]]; then
+        printf '    [WARN] run %s: metrics file empty — ollama --verbose produced no output\n' "$run_num"
+    fi
+    if [[ ! -s "$response_file" ]]; then
+        printf '    [WARN] run %s: response file empty — model produced no output\n' "$run_num"
+    fi
+
     parse_metrics "$metrics_file"
+
+    if [[ "$METRIC_EVAL_COUNT" == "0" ]]; then
+        printf '    [WARN] run %s: zero tokens in metrics — eval rate will be meaningless\n' "$run_num"
+    fi
 
     local load_s total_s quality
     load_s=$(dur_to_sec "$METRIC_LOAD_DUR")
@@ -506,6 +532,7 @@ run_single_test() {
         "$load_s" "$total_s" "$METRIC_PE_RATE" \
         "$energy_before" "$energy_after" "$quality" >> "$DATA_CSV"
 
+    if [[ "$VERBOSE" -eq 0 ]]; then printf '\r'; fi
     printf '    run %s: eval=%.1f tok/s  count=%s  total=%ss  quality=%s/3\n' \
         "$run_num" "$METRIC_EVAL_RATE" "$METRIC_EVAL_COUNT" "$total_s" "$quality"
 }
@@ -640,7 +667,7 @@ generate_model_report() {
             local resp_file="${TMPDIR_BENCH}/${model_safe}_${test_id}_run1.txt"
             if [[ -f "$resp_file" ]]; then
                 printf '**Sample response (run 1)**:\n\n```\n'
-                strip_ansi < "$resp_file" | head -10
+                strip_ansi < "$resp_file" | head -10 || true
                 printf '```\n\n'
             fi
         done
